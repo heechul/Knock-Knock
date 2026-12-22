@@ -167,18 +167,20 @@ ThresholdDetectionResult detect_latency_threshold(const std::vector<uint64_t>& l
     // Define "significant" as rising more than 5% of the valley-to-peak range
     const double rise_threshold = valley_to_peak * 0.05;
     
-    // Walk from high_peak towards valley
-    // Find the point where the derivative (rise rate) first exceeds our threshold
-    // This is the "left foot" - where the bump starts rising
-    for (size_t i = high_peak_idx; i > valley_idx + 1; --i) {
-        double curr = result.smoothed_histogram[i];
-        double prev = result.smoothed_histogram[i - 1];
-        double rise = curr - prev; // positive when curve goes up as we move right
-        
-        // If we're still rising significantly as we move right, we're past the foot
-        if (rise > rise_threshold) {
-            // The left foot is where the rise starts to become significant
-            threshold_idx = i - 1;
+    // Walk left from high_peak towards valley until we descend to the foot
+    // of the high-latency bump (within 5% of the valley-to-peak height), then
+    // place the threshold at the midpoint of the low-density valley so both
+    // hit and conflict modes have symmetric safety margins.
+    const double foot_height = valley_val + valley_to_peak * 0.05;
+    for (size_t i = high_peak_idx; i >= valley_idx; --i) {
+        if (result.smoothed_histogram[i] <= foot_height) {
+            size_t right_edge = i;
+            size_t left_edge = i;
+            while (left_edge > result.main_peak_idx + 1 &&
+                   result.smoothed_histogram[left_edge - 1] <= foot_height) {
+                --left_edge;
+            }
+            threshold_idx = left_edge + (right_edge - left_edge) / 2;
             found_left_foot = true;
             break;
         }
