@@ -493,7 +493,7 @@ static bool derive_row_masks(const std::vector<uint64_t>& hit_diffs,
     }
 
     std::array<bool, 64> observed{};
-    std::array<bool, 64> hit_varies{};
+    std::array<size_t, 64> hit_vary_count{};
     std::array<bool, 64> conflict_varies{};
 
     for (uint64_t diff : hit_diffs) {
@@ -502,7 +502,7 @@ static bool derive_row_masks(const std::vector<uint64_t>& hit_diffs,
             const uint64_t m = 1ULL << bit;
             if (diff & m) {
                 observed[bit] = true;
-                hit_varies[bit] = true;
+                hit_vary_count[bit]++;
             }
         }
     }
@@ -517,10 +517,13 @@ static bool derive_row_masks(const std::vector<uint64_t>& hit_diffs,
         }
     }
 
+    // Tolerate up to 0.5% stray outlier hits (e.g., occasional timing glitch)
+    // while cleanly rejecting column bits (which vary in a large fraction of hits).
+    const size_t max_hit_noise = hit_diffs.size() / 200;
     analysis.observed = observed;
     analysis.conflict_varies = conflict_varies;
     for (size_t bit = 0; bit < 64; ++bit) {
-        analysis.hit_invariant[bit] = observed[bit] && !hit_varies[bit];
+        analysis.hit_invariant[bit] = observed[bit] && (hit_vary_count[bit] <= max_hit_noise);
     }
 
     printf("[ LOG ] - Row mask bit analysis:\n");
@@ -704,6 +707,10 @@ bool FullAnalysis::collect_same_bank_samples(size_t target_pairs,
     std::random_device rd;
     std::mt19937_64 gen(rd());
     std::uniform_int_distribution<size_t> dist(0, mem_size_ - 1);
+    std::uniform_int_distribution<size_t> cl_in_page_dist(0, 63);   // 64 cache lines per 4KB page
+    std::uniform_int_distribution<int> flip_bit_dist(6, 24);        // single-bit probes (64B..16MB)
+    std::uniform_int_distribution<int> win_shift_dist(12, 20);      // multi-scale windows (4KB..1MB)
+    std::uniform_int_distribution<int> mode_dist(0, 9);
 
     size_t attempts = 0;
     size_t attempt_limit = config_.row_max_attempts;
@@ -712,15 +719,42 @@ bool FullAnalysis::collect_same_bank_samples(size_t target_pairs,
 
     while (true) {
         while (attempts < attempt_limit) {
-            void* p1 = (char*)mem_region_ + (dist(gen) & ~0x3f);
-            void* p2 = (char*)mem_region_ + (dist(gen) & ~0x3f);
+            size_t off1 = dist(gen) & ~0x3fULL;
+            size_t off2 = 0;
 
-            uint64_t time = measure_one_block_access_time(p1, p2);
-            ++attempts;
+            // Mix local/multi-scale sampling (to actually observe same-row hits
+            // and probe column-vs-row boundaries) with global random sampling
+            // (to observe all high bits and diverse same-bank conflicts).
+            const bool need_hits = (hit_diffs.size() < min_hits);
+            const bool need_conflicts = (conflict_diffs.size() < min_conflicts);
+            const int r = mode_dist(gen);
 
-            if (delay_us_ > 0) {
-                usleep(delay_us_);
+            if (need_hits && (!need_conflicts || r < 7)) {
+                const int local_mode = r % 3;
+                if (local_mode == 0) {
+                    // Same 4KB page: probes column bits 6..11
+                    off2 = (off1 & ~0xfffULL) | (cl_in_page_dist(gen) << 6);
+                } else if (local_mode == 1) {
+                    // Single-bit flip: individually tests bits 6..24
+                    const int bit = flip_bit_dist(gen);
+                    off2 = off1 ^ (1ULL << bit);
+                } else {
+                    // Multi-scale window: probes multi-bit deltas in 4KB..1MB
+                    const size_t span = 1ULL << win_shift_dist(gen);
+                    const size_t base = off1 & ~(span - 1);
+                    off2 = base | (dist(gen) & (span - 1) & ~0x3fULL);
+                }
+                if (off2 >= mem_size_) {
+                    off2 = dist(gen) & ~0x3fULL;
+                }
+            } else {
+                // Global random pair across the entire allocated buffer
+                off2 = dist(gen) & ~0x3fULL;
             }
+
+            void* p1 = (char*)mem_region_ + off1;
+            void* p2 = (char*)mem_region_ + off2;
+            ++attempts;
 
             uint64_t v1 = virt_to_phys((uint64_t)p1);
             uint64_t v2 = virt_to_phys((uint64_t)p2);
@@ -736,6 +770,12 @@ bool FullAnalysis::collect_same_bank_samples(size_t target_pairs,
 
             if (!is_same_bank(diff)) {
                 continue;
+            }
+
+            uint64_t time = measure_one_block_access_time(p1, p2);
+
+            if (delay_us_ > 0) {
+                usleep(delay_us_);
             }
 
             const bool conflict = time > threshold_;
