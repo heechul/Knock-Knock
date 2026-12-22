@@ -36,59 +36,72 @@ static inline uint64_t read_pmccntr(void)
     asm volatile("mrs %0, pmccntr_el0" : "=r"(val));
     return val;
 }
+
+/**
+ * @brief Measure a single back-to-back pair access on ARM64
+ *
+ * Evicts both cache lines to DRAM (PoC), then issues both loads without an
+ * intervening data dependency so different-bank pairs exploit bank-level
+ * parallelism while same-bank different-row pairs serialize on the row buffer.
+ */
+static inline uint64_t measure_pair_once_aarch64(volatile void* p1, volatile void* p2)
+{
+    uint64_t t0, t1;
+    uint32_t v1, v2;
+
+    // Evict both addresses from all cache levels to Point of Coherency (DRAM)
+    asm volatile(
+        "dc civac, %0\n\t"
+        "dc civac, %1\n\t"
+        "dsb sy\n\t"
+        "isb\n\t"
+        :
+        : "r"(p1), "r"(p2)
+        : "memory");
+
+    // Time back-to-back independent loads to p1 and p2
+    asm volatile(
+        "mrs %0, pmccntr_el0\n\t"
+        "isb\n\t"
+        "ldrb %w2, [%4]\n\t"
+        "ldrb %w3, [%5]\n\t"
+        "eor %w2, %w2, %w3\n\t"
+        "cbz %w2, 1f\n\t"
+        "1:\n\t"
+        "dsb sy\n\t"
+        "isb\n\t"
+        "mrs %1, pmccntr_el0\n\t"
+        : "=&r"(t0), "=&r"(t1), "=&r"(v1), "=&r"(v2)
+        : "r"(p1), "r"(p2)
+        : "memory");
+
+    return t1 - t0;
+}
 #endif
 
 
 
 uint64_t measure_one_block_access_time(volatile void* p1, volatile void* p2)
 {
-    uint64_t t0, t1;
-    
     #if defined(__aarch64__)
-    // Evict both addresses from the cache to eliminate cache effects
-    asm volatile("DC CIVAC, %0" ::"r"(p1));  // Clean & invalidate p1
-    asm volatile("DC CIVAC, %0" ::"r"(p2));  // Clean & invalidate p2
+    // 1 warmup round populates TLB entries and primes DRAM row buffers so
+    // different-bank and same-row pairs hit open rows while same-bank
+    // different-row pairs repeatedly conflict.
+    (void)measure_pair_once_aarch64(p1, p2);
 
-    // Memory barriers to ensure cache operations complete
-    asm volatile("DSB SY");  // Data synchronization barrier
-    asm volatile("ISB");
-    asm volatile("NOP; NOP; NOP; NOP; NOP; NOP; NOP; NOP; NOP; NOP");
-    // Access p1 to open its row
-    volatile char val = *(volatile char *)p1;
-
-    // Conditional branch to prevent OoO speculation
-    if (val == 0xAB)
+    // Median over 9 timed rounds filters out single-shot DRAM refresh (tRFC)
+    // and OS jitter outliers.
+    constexpr size_t kArmRounds = 9;
+    uint64_t samples[kArmRounds];
+    for (size_t i = 0; i < kArmRounds; ++i)
     {
-        asm volatile("nop" ::: "memory");
+        samples[i] = measure_pair_once_aarch64(p1, p2);
     }
-
-    // Create a fake dependency on val, but don't change the address
-    // this allows to avoid speculative load of p2
-    uintptr_t safe_ptr;
-    asm volatile(
-        "add %0, %1, #0\n\t"
-        "eor %0, %0, %2\n\t"
-        "eor %0, %0, %2\n\t"
-        : "=&r"(safe_ptr)
-        : "r"(p2), "r"(val)
-        : "memory");
-    volatile void *safe_p2 = (void *)safe_ptr;
-    assert(safe_p2 == p2 && "safe_p2 should equal p2 (dependency transformation failed!)");
-
-    asm volatile("NOP; NOP; NOP; NOP; NOP; NOP; NOP; NOP; NOP; NOP");
-
-    // Time access to actual p2
-    asm volatile("DSB SY");
-    asm volatile("ISB");
-    asm volatile("mrs %0, pmccntr_el0" : "=r"(t0)); // Time start
-    val = *(volatile char *)safe_p2;
-    asm volatile("DSB SY");
-    asm volatile("ISB");
-    asm volatile("mrs %0, pmccntr_el0" : "=r"(t1)); // Time end
-
-    return t1 - t0;
+    std::nth_element(samples, samples + kArmRounds / 2, samples + kArmRounds);
+    return samples[kArmRounds / 2];
 
     #elif defined(__powerpc64__)
+    uint64_t t0, t1;
     /* 1.  Evict p1 / p2 from the data cache */
     asm volatile("dcbf 0,%0" :: "r"(p1) : "memory");
     asm volatile("dcbf 0,%0" :: "r"(p2) : "memory");
@@ -123,6 +136,7 @@ uint64_t measure_one_block_access_time(volatile void* p1, volatile void* p2)
     return t1 - t0;
 
     #else // Default to x86
+    uint64_t t0, t1;
     asm volatile("clflush (%0)" ::"r"(p1));
     asm volatile("clflush (%0)" ::"r"(p2));
     asm volatile("mfence"); // Ensure all cache flushes are complete
@@ -164,10 +178,18 @@ uint64_t time_tuple(volatile char *a1, volatile char *a2, size_t rounds)
     std::vector<uint64_t> times;
     times.reserve(rounds);
     
+#if defined(__aarch64__)
+    (void)measure_pair_once_aarch64(a1, a2);
+    for (size_t i = 0; i < rounds; i++)
+    {
+        times.push_back(measure_pair_once_aarch64(a1, a2));
+    }
+#else
     for (size_t i = 0; i < rounds; i++)
     {
         times.push_back(measure_one_block_access_time(a1, a2));
     }
+#endif
     std::sort(times.begin(), times.end());
     uint64_t median_time = times[times.size() / 2];
     return median_time;
